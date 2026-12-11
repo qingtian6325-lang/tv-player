@@ -78,6 +78,12 @@ video{width:100%;height:100%;background:#000;display:block}
 .fav{position:absolute;top:6px;right:8px;background:none;border:none;color:var(--dim);
   font-size:16px;cursor:pointer;padding:2px;line-height:1}
 .fav.on{color:#e8a13a}
+.lat{position:absolute;top:7px;left:9px;font-size:10px;color:var(--dim);
+  background:rgba(255,255,255,.05);border:1px solid var(--line);
+  border-radius:10px;padding:2px 7px;line-height:1.4;white-space:nowrap}
+.lat.good{color:#2ecc71;border-color:#1e5c38}
+.lat.mid{color:#e8a13a;border-color:#6b4d16}
+.lat.bad{color:#ff6b5e;border-color:#6e2a24}
 /* ---- 搜索 ---- */
 #searchRow{flex:none;padding:8px 12px 4px}
 #search{
@@ -237,6 +243,88 @@ function renderChips(){
     chips.appendChild(b);
   });
 }
+
+/* 每台延迟：卡片进入视野才测（最快路线的响应时间），并发限流，结果缓存 5 分钟 */
+const latCache=new Map(); // url -> {ms:number|null, at:number}
+let latQueue=[],latActive=0;
+const LAT_MAX=6,LAT_TIMEOUT=6000,LAT_TTL=5*60*1000;
+function latText(ms){
+  if(ms===undefined)return '延迟 …';
+  if(ms===null)return '延迟 —';
+  return ms>=1000?('延迟 '+(ms/1000).toFixed(1)+'s'):('延迟 '+ms+'ms');
+}
+function latClass(ms){
+  if(ms===undefined||ms===null)return 'lat'+(ms===null?' bad':'');
+  return 'lat '+(ms<800?'good':ms<2000?'mid':'bad');
+}
+function bestLat(c){
+  let best=undefined,any=false;
+  for(const u of (c.lines&&c.lines.length?c.lines:[c.play])){
+    const e=latCache.get(u);
+    if(e&&Date.now()-e.at<LAT_TTL){
+      any=true;
+      if(e.ms!==null&&(best===undefined||best===null||e.ms<best))best=e.ms;
+      else if(best===undefined)best=null;
+    }
+  }
+  return any?best:undefined;
+}
+function paintLat(el,c){
+  const ms=bestLat(c);
+  el.textContent=latText(ms);
+  el.className=latClass(ms);
+}
+function pumpLat(){
+  while(latActive<LAT_MAX&&latQueue.length){
+    const job=latQueue.shift();
+    latActive++;
+    job().finally(()=>{latActive--;pumpLat();});
+  }
+}
+async function probeUrl(u){
+  const e=latCache.get(u);
+  if(e&&Date.now()-e.at<LAT_TTL)return;
+  const t0=performance.now();
+  let ms=null;
+  try{
+    const ctrl=new AbortController();
+    const timer=setTimeout(()=>ctrl.abort(),LAT_TIMEOUT);
+    await fetch(u,{mode:'no-cors',cache:'no-store',signal:ctrl.signal});
+    clearTimeout(timer);
+    ms=Math.round(performance.now()-t0);
+  }catch(err){ms=null;}
+  latCache.set(u,{ms,at:Date.now()});
+}
+function scheduleLat(el,c){
+  if(bestLat(c)!==undefined){paintLat(el,c);return;}
+  const urls=(c.lines&&c.lines.length?c.lines:[c.play]).slice(0,4);
+  let pending=urls.length;
+  urls.forEach(u=>{
+    latQueue.push(async()=>{
+      await probeUrl(u);
+      if(el.isConnected)paintLat(el,c);
+      if(--pending===0&&el.isConnected)paintLat(el,c);
+    });
+  });
+  pumpLat();
+}
+let latObserver=null;
+function observeLat(el,c){
+  if(!('IntersectionObserver' in window)){scheduleLat(el,c);return;}
+  if(!latObserver){
+    latObserver=new IntersectionObserver(entries=>{
+      entries.forEach(en=>{
+        if(en.isIntersecting){
+          latObserver.unobserve(en.target);
+          scheduleLat(en.target._latEl,en.target._latChannel);
+        }
+      });
+    },{root:grid,rootMargin:'200px'});
+  }
+  el._latEl=el.querySelector('.lat');
+  el._latChannel=c;
+  latObserver.observe(el);
+}
 function renderGrid(){
   const q=search.value.trim().toLowerCase();
   let list=channels.map((c,i)=>({...c,idx:i}))
@@ -254,7 +342,7 @@ function renderGrid(){
     const d=document.createElement('div');
     d.className='card'+(cur===c.idx?' on':'');
     const lines=c.lines&&c.lines.length>1?' · '+c.lines.length+' 条路线':'';
-    d.innerHTML='<div class="t">'+escapeHtml(c.name)+'</div><div class="g">'+escapeHtml(c.sub||c.group)+lines+'</div>';
+    d.innerHTML='<span class="lat">延迟 …</span><div class="t">'+escapeHtml(c.name)+'</div><div class="g">'+escapeHtml(c.sub||c.group)+lines+'</div>';
     const fav=document.createElement('button');
     const isFav=favorites.includes(keyOf(c));
     fav.className='fav'+(isFav?' on':'');fav.textContent=isFav?'★':'☆';
@@ -268,6 +356,7 @@ function renderGrid(){
     d.appendChild(fav);
     d.onclick=()=>{userPicked=true;play(c.idx);};
     grid.appendChild(d);
+    observeLat(d,c);
   });
 }
 function renderAll(){renderChips();renderGrid();}
@@ -297,8 +386,17 @@ function play(idx,lineIndex,attempt){
   const c=channels[idx];if(!c)return;
   if(!c.lines||!c.lines.length)c.lines=[c.play];
   cur=idx;
-  curLine=(typeof lineIndex==='number')?lineIndex
-    :(typeof lastLines[keyOf(c)]==='number'&&lastLines[keyOf(c)]<c.lines.length?lastLines[keyOf(c)]:0);
+  if(typeof lineIndex==='number'){curLine=lineIndex;}
+  else{
+    // start from the fastest measured line when latency is known
+    let bestI=-1,bestMs=Infinity;
+    c.lines.forEach((u,i)=>{
+      const e=latCache.get(u);
+      if(e&&e.ms!==null&&e.ms<bestMs){bestMs=e.ms;bestI=i;}
+    });
+    curLine=bestI>=0?bestI
+      :(typeof lastLines[keyOf(c)]==='number'&&lastLines[keyOf(c)]<c.lines.length?lastLines[keyOf(c)]:0);
+  }
   attempt=attempt||0;
   const token=++playToken;
   if(playTimer){clearTimeout(playTimer);playTimer=null;}
