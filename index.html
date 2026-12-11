@@ -64,6 +64,15 @@ video{width:100%;height:100%;background:#000;display:block}
 #chName{font-size:16px;font-weight:700;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #chGroup{font-size:12px;color:var(--dim);background:var(--card);border:1px solid var(--line);
   padding:4px 10px;border-radius:20px;white-space:nowrap}
+#lineBar{display:none;flex-wrap:wrap;gap:7px;align-items:center;padding:8px 4px 0;color:var(--dim);font-size:12px}
+#lineBar.show{display:flex}
+.linebtn{background:var(--card);border:1px solid var(--line);color:var(--txt);
+  border-radius:20px;padding:7px 14px;font-size:12px;cursor:pointer}
+.linebtn.on{background:var(--acc);border-color:var(--acc);color:#04140a;font-weight:700}
+.card{position:relative}
+.fav{position:absolute;top:6px;right:8px;background:none;border:none;color:var(--dim);
+  font-size:16px;cursor:pointer;padding:2px;line-height:1}
+.fav.on{color:#e8a13a}
 /* ---- 搜索 ---- */
 #searchRow{flex:none;padding:8px 12px 4px}
 #search{
@@ -154,6 +163,7 @@ video{width:100%;height:100%;background:#000;display:block}
     <span id="chName">还没选频道</span>
     <span id="chGroup" style="display:none"></span>
   </div>
+  <div id="lineBar"></div>
 </div>
 
 <div id="searchRow"><input id="search" placeholder="🔍 搜索频道…" autocomplete="off"></div>
@@ -182,20 +192,209 @@ const v=document.getElementById('v'),msg=document.getElementById('msg'),
       grid=document.getElementById('grid'),chips=document.getElementById('chips'),
       search=document.getElementById('search'),chName=document.getElementById('chName'),
       chGroup=document.getElementById('chGroup'),liveDot=document.getElementById('liveDot'),
-      count=document.getElementById('count');
-let hls=null,cur=-1,retry=0,curGroup='全部';
-const channels=CHANNELS.slice();
-const GROUP_ORDER=['馬來西亞','新加坡','台灣','大陸','體育','央视卫视','看看新闻','香港'];
-const groups=()=>{
-  const have=[...new Set(channels.map(c=>c.group))];
-  return ['全部',...GROUP_ORDER.filter(g=>have.includes(g)),...have.filter(g=>!GROUP_ORDER.includes(g))];
-};
+      count=document.getElementById('count'),lineBar=document.getElementById('lineBar');
+const GATEWAY='https://iptv-gateway.qingtian6325.workers.dev/interface.m3u';
+let hls=null,cur=-1,curLine=0,curGroup='全部',playToken=0,playTimer=null,userPicked=false;
+const channels=CHANNELS.map(c=>({...c,lines:[c.play]}));
+const keyOf=c=>c.name+'|'+c.group;
+const storeGet=(k,f)=>{try{const x=JSON.parse(localStorage.getItem(k)||'null');return x===null?f:x;}catch(e){return f;}};
+const storeSet=(k,x)=>{try{localStorage.setItem(k,JSON.stringify(x));}catch(e){}};
+let favorites=storeGet('mytv_favorites',[]),recents=storeGet('mytv_recents',[]),
+    lastLines=storeGet('mytv_last_lines',{});
 
 function show(html){msg.style.display='flex';msg.innerHTML=html;}
 function hide(){msg.style.display='none';}
 function loading(t){show('<div><div class="spin"></div>'+t+'</div>');}
-function bust(u){return u+(u.includes('?')?'&':'?')+'t='+Date.now();}
+function escapeHtml(s){return String(s).replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));}
 function workerBase(){return (localStorage.getItem('mytv_worker')||'https://tv-player.qingtian6325.workers.dev').replace(/\/+$/,'');}
+
+const groups=()=>{
+  const have=[...new Set(channels.map(c=>c.group))];
+  return ['全部','⭐收藏','🕘最近',...have];
+};
+function inGroup(c,g){
+  if(g==='全部')return true;
+  if(g==='⭐收藏')return favorites.includes(keyOf(c));
+  if(g==='🕘最近')return recents.includes(keyOf(c));
+  return c.group===g;
+}
+function renderChips(){
+  const q=search.value.trim().toLowerCase();
+  chips.innerHTML='';
+  groups().forEach(g=>{
+    const list=channels.filter(c=>inGroup(c,g)).filter(c=>!q||c.name.toLowerCase().includes(q));
+    if(g!=='全部'&&!list.length)return;
+    const b=document.createElement('button');
+    b.className='chip'+(curGroup===g?' on':'');
+    b.innerHTML=escapeHtml(g)+' <span class="n">'+list.length+'</span>';
+    b.onclick=()=>{curGroup=g;renderChips();renderGrid();};
+    chips.appendChild(b);
+  });
+}
+function renderGrid(){
+  const q=search.value.trim().toLowerCase();
+  let list=channels.map((c,i)=>({...c,idx:i}))
+    .filter(c=>inGroup(c,curGroup))
+    .filter(c=>!q||c.name.toLowerCase().includes(q)||c.group.includes(q)||(c.sub||'').toLowerCase().includes(q));
+  if(curGroup==='🕘最近')list.sort((a,b)=>recents.indexOf(keyOf(a))-recents.indexOf(keyOf(b)));
+  grid.innerHTML='';
+  const MAXR=600,shown=list.slice(0,MAXR);
+  const totalLines=channels.reduce((s,c)=>s+(c.lines?c.lines.length:1),0);
+  count.textContent=list.length>MAXR
+    ?('共 '+list.length+' 个频道，只显示前 '+MAXR+' 个，用搜索找台')
+    :(list.length+' 个频道 · 全站 '+channels.length+' 台 / '+totalLines+' 条路线');
+  if(!list.length){grid.innerHTML='<div id="empty">没找到，换个关键词试试</div>';return;}
+  shown.forEach(c=>{
+    const d=document.createElement('div');
+    d.className='card'+(cur===c.idx?' on':'');
+    const lines=c.lines&&c.lines.length>1?' · '+c.lines.length+' 条路线':'';
+    d.innerHTML='<div class="t">'+escapeHtml(c.name)+'</div><div class="g">'+escapeHtml(c.sub||c.group)+lines+'</div>';
+    const fav=document.createElement('button');
+    const isFav=favorites.includes(keyOf(c));
+    fav.className='fav'+(isFav?' on':'');fav.textContent=isFav?'★':'☆';
+    fav.title=isFav?'取消收藏':'收藏';
+    fav.onclick=e=>{
+      e.stopPropagation();
+      const k=keyOf(c),at=favorites.indexOf(k);
+      if(at>=0)favorites.splice(at,1);else favorites.unshift(k);
+      storeSet('mytv_favorites',favorites);renderAll();
+    };
+    d.appendChild(fav);
+    d.onclick=()=>{userPicked=true;play(c.idx);};
+    grid.appendChild(d);
+  });
+}
+function renderAll(){renderChips();renderGrid();}
+let searchTimer=null;
+search.oninput=()=>{clearTimeout(searchTimer);searchTimer=setTimeout(renderAll,120);};
+
+function setPlayingUI(c,ok){
+  chName.textContent=(ok?'▶ ':'')+c.name;
+  chGroup.style.display='';
+  chGroup.textContent=c.group+(c.lines&&c.lines.length>1?' · 路线 '+(curLine+1)+'/'+c.lines.length:'');
+  liveDot.classList.toggle('on',!!ok);
+}
+function renderLineBar(c){
+  lineBar.innerHTML='';
+  if(!c.lines||c.lines.length<2){lineBar.className='';return;}
+  lineBar.className='show';
+  const lab=document.createElement('span');lab.textContent='路线';lineBar.appendChild(lab);
+  c.lines.forEach((u,i)=>{
+    const b=document.createElement('button');
+    b.className='linebtn'+(i===curLine?' on':'');
+    b.textContent='路线 '+(i+1);
+    b.onclick=()=>{userPicked=true;play(cur,i);};
+    lineBar.appendChild(b);
+  });
+}
+function play(idx,lineIndex,attempt){
+  const c=channels[idx];if(!c)return;
+  if(!c.lines||!c.lines.length)c.lines=[c.play];
+  cur=idx;
+  curLine=(typeof lineIndex==='number')?lineIndex
+    :(typeof lastLines[keyOf(c)]==='number'&&lastLines[keyOf(c)]<c.lines.length?lastLines[keyOf(c)]:0);
+  attempt=attempt||0;
+  const token=++playToken;
+  if(playTimer){clearTimeout(playTimer);playTimer=null;}
+  renderGrid();
+  const url=c.lines[curLine];
+  setPlayingUI(c,false);
+  renderLineBar(c);
+  loading('正在加载 '+c.name+(c.lines.length>1?' 路线 '+(curLine+1)+'/'+c.lines.length:'')+'…');
+  document.getElementById('player').scrollIntoView({behavior:'smooth',block:'nearest'});
+  const k=keyOf(c);
+  recents=[k,...recents.filter(x=>x!==k)].slice(0,30);storeSet('mytv_recents',recents);
+  storeSet('mytv_pub_last_key',k);
+  if(hls){hls.destroy();hls=null;}
+  let settled=false;
+  const markOk=()=>{
+    if(token!==playToken||settled)return;settled=true;
+    if(playTimer){clearTimeout(playTimer);playTimer=null;}
+    lastLines[k]=curLine;storeSet('mytv_last_lines',lastLines);
+    hide();setPlayingUI(c,true);
+  };
+  const fail=()=>{
+    if(token!==playToken||settled)return;settled=true;
+    if(playTimer){clearTimeout(playTimer);playTimer=null;}
+    if(curLine+1<c.lines.length){
+      loading(c.name+' 路线 '+(curLine+1)+' 播不了，自动切路线 '+(curLine+2)+'…');
+      setTimeout(()=>{if(token===playToken)play(idx,curLine+1,0);},600);
+    }else if(attempt<2){
+      loading('信号中断，重连中…('+(attempt+1)+'/2)');
+      setTimeout(()=>{if(token===playToken)play(idx,0,attempt+1);},2500);
+    }else{
+      setPlayingUI(c,false);
+      show('<div>❌ 播不了<div style="font-size:12px;margin-top:6px">'+
+        (c.lines.length>1?c.lines.length+' 条路线都试过了，':'')+
+        '这个源在你网络下不可用</div><button id="retryBtn">换个频道试试</button></div>');
+      document.getElementById('retryBtn').onclick=()=>{
+        hide();chGroup.style.display='none';liveDot.classList.remove('on');
+        chName.textContent='还没选频道';lineBar.className='';lineBar.innerHTML='';
+      };
+    }
+  };
+  playTimer=setTimeout(fail,15000);
+  if(v.canPlayType('application/vnd.apple.mpegurl')){
+    v.src=url;
+    v.onplaying=markOk;
+    v.onerror=fail;
+    const p=v.play();if(p&&p.catch)p.catch(()=>{});
+  }else if(window.Hls&&Hls.isSupported()){
+    hls=new Hls({maxBufferLength:30,liveSyncDurationCount:3});
+    hls.loadSource(url);hls.attachMedia(v);
+    hls.on(Hls.Events.MANIFEST_PARSED,()=>{markOk();const p=v.play();if(p&&p.catch)p.catch(()=>{});});
+    hls.on(Hls.Events.ERROR,(ev,data)=>{
+      if(!data||!data.fatal)return;
+      if(data.type===Hls.ErrorTypes.MEDIA_ERROR&&hls){try{hls.recoverMediaError();return;}catch(e){}}
+      fail();
+    });
+  }else{show('❌ 当前浏览器不支持 HLS 播放');}
+}
+v.addEventListener('playing',hide);
+
+/* 多源合并列表（统一入口网关）：默认自动载入，同名多路线 */
+let gatewayLoaded=false;
+async function loadGateway(btn){
+  if(gatewayLoaded){curGroup='央视';renderAll();return;}
+  if(btn)btn.textContent='🌐 多源合并 加载中…';
+  try{
+    const ctrl=new AbortController();
+    const timer=setTimeout(()=>ctrl.abort(),35000);
+    const r=await fetch(GATEWAY,{signal:ctrl.signal});
+    clearTimeout(timer);
+    if(!r.ok)throw new Error('http '+r.status);
+    const txt=await r.text();
+    const byKey=new Map();let pending=null;
+    for(const raw of txt.split(String.fromCharCode(10))){
+      const line=raw.trim();if(!line)continue;
+      if(line.startsWith('#EXTINF')){
+        const qc=line.lastIndexOf('",');
+        const name=(qc>=0?line.slice(qc+2):line.split(',').pop()||'').trim()||'未命名';
+        const gt=(line.match(/group-title="([^"]*)"/)||[])[1]||'未分组';
+        pending={name,group:gt};
+      }else if(pending&&/^https?:\/\//i.test(line)){
+        const k=pending.name+'|'+pending.group;
+        if(byKey.has(k)){
+          const ex=byKey.get(k);
+          if(!ex.lines.includes(line))ex.lines.push(line);
+        }else{
+          byKey.set(k,{name:pending.name,group:pending.group,play:line,lines:[line]});
+        }
+        pending=null;
+      }
+    }
+    const list=[...byKey.values()];
+    if(!list.length)throw new Error('空列表');
+    channels.unshift(...list);
+    gatewayLoaded=true;
+    if(btn)btn.textContent='🌐 多源合并 '+list.length+' 台';
+    if(btn)btn.classList.add('done');
+    if(!userPicked)curGroup='央视';
+    renderAll();
+  }catch(e){
+    if(btn)btn.textContent='🌐 多源合并 ❌点我重试';
+  }
+}
 
 async function loadWorkerChannels(){
   const base=workerBase(),stat=document.getElementById('wstat');
@@ -205,82 +404,11 @@ async function loadWorkerChannels(){
     if(!r.ok)throw new Error('http '+r.status);
     const j=await r.json();
     let n=0;
-    for(const c of j.channels||[]){channels.push({name:c.name,group:c.group,play:base+c.play});n++;}
+    for(const c of j.channels||[]){channels.push({name:c.name,group:c.group,play:base+c.play,lines:[base+c.play]});n++;}
     stat.textContent='✅ 已加载 '+n+' 路';
     renderAll();
   }catch(e){stat.textContent='❌ Worker 连接失败：'+e.message;}
 }
-
-function renderChips(){
-  const gs=groups(),q=search.value.trim().toLowerCase();
-  chips.innerHTML='';
-  gs.forEach(g=>{
-    const list=channels.filter(c=>c.group===g||g==='全部')
-      .filter(c=>!q||c.name.toLowerCase().includes(q));
-    if(g!=='全部'&&!list.length)return;
-    const b=document.createElement('button');
-    b.className='chip'+(curGroup===g?' on':'');
-    b.innerHTML=g+' <span class="n">'+list.length+'</span>';
-    b.onclick=()=>{curGroup=g;renderChips();renderGrid();};
-    chips.appendChild(b);
-  });
-}
-function renderGrid(){
-  const q=search.value.trim().toLowerCase();
-  const list=channels.map((c,i)=>({...c,idx:i}))
-    .filter(c=>(curGroup==='全部'||c.group===curGroup))
-    .filter(c=>!q||c.name.toLowerCase().includes(q)||c.group.includes(q)||(c.sub||'').toLowerCase().includes(q));
-  grid.innerHTML='';
-  const MAXR=600,shown=list.slice(0,MAXR);
-  count.textContent=list.length>MAXR?('共 '+list.length+' 个频道，只显示前 '+MAXR+' 个，用搜索找台'):(list.length+' 个频道');
-  if(!list.length){grid.innerHTML='<div id="empty">没找到，换个关键词试试</div>';return;}
-  shown.forEach(c=>{
-    const d=document.createElement('div');
-    d.className='card'+(cur===c.idx?' on':'');
-    d.innerHTML='<div class="t">'+escapeHtml(c.name)+'</div><div class="g">'+escapeHtml(c.sub||c.group)+'</div>';
-    d.onclick=()=>play(c.idx);
-    grid.appendChild(d);
-  });
-}
-function escapeHtml(s){return s.replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));}
-function renderAll(){renderChips();renderGrid();}
-
-search.oninput=()=>{renderChips();renderGrid();};
-
-function setPlayingUI(c,ok){
-  chName.textContent=(ok?'▶ ':'')+c.name;
-  chGroup.style.display='';chGroup.textContent=c.group;
-  liveDot.classList.toggle('on',!!ok);
-}
-function play(idx){
-  cur=idx;retry=0;
-  try{localStorage.setItem('mytv_pub_last',String(idx));}catch(e){}
-  renderGrid();
-  const c=channels[idx],url=c.play;
-  setPlayingUI(c,false);
-  loading('正在加载 '+c.name+'…');
-  document.getElementById('player').scrollIntoView({behavior:'smooth',block:'nearest'});
-  if(hls){hls.destroy();hls=null;}
-  const fail=()=>{
-    if(retry<3){retry++;loading('信号中断，重连中…('+retry+'/3)');
-      setTimeout(()=>play(idx),2500);}
-    else{setPlayingUI(c,false);
-      show('<div>❌ 播不了<div style="font-size:12px;margin-top:6px">这个源在你网络下不可用</div><button id="retryBtn">换个频道试试</button></div>');
-      document.getElementById('retryBtn').onclick=()=>{hide();setPlayingUI({name:'还没选频道'},false);chGroup.style.display='none';liveDot.classList.remove('on');chName.textContent='还没选频道';};
-    }
-  };
-  if(v.canPlayType('application/vnd.apple.mpegurl')){
-    v.src=url;v.play().catch(()=>{});
-    v.onplaying=()=>{hide();setPlayingUI(c,true);};
-    v.onerror=fail;
-  }else if(window.Hls&&Hls.isSupported()){
-    hls=new Hls({maxBufferLength:30,liveSyncDurationCount:3});
-    hls.loadSource(url);hls.attachMedia(v);
-    hls.on(Hls.Events.MANIFEST_PARSED,()=>{hide();setPlayingUI(c,true);v.play().catch(()=>{});});
-    hls.on(Hls.Events.ERROR,(ev,data)=>{if(data.fatal)fail();});
-  }else{show('❌ 当前浏览器不支持 HLS 播放');}
-}
-v.addEventListener('playing',hide);
 
 /* 设置弹窗 */
 const sheet=document.getElementById('sheet'),wurl=document.getElementById('wurl');
@@ -302,7 +430,13 @@ const TG_SUBS=[['iptv888','IPTV888'],['kuliao','裤佬'],['yang','YanG'],['livey
 const loadedSubs={};
 function renderSrcs(){
   const box=document.getElementById('srcs');
-  box.innerHTML='<span class="lab">TG新源</span>';
+  box.innerHTML='<span class="lab">源</span>';
+  const gb=document.createElement('button');
+  gb.className='srcbtn'+(gatewayLoaded?' done':'');
+  gb.id='gatewayBtn';
+  gb.textContent=gatewayLoaded?'🌐 多源合并':'🌐 多源合并 加载中…';
+  gb.onclick=()=>loadGateway(gb);
+  box.appendChild(gb);
   TG_SUBS.forEach(([key,label])=>{
     const b=document.createElement('button');
     b.className='srcbtn'+(loadedSubs[key]?' done':'');
@@ -320,13 +454,16 @@ async function loadSub(key,label,btn){
     if(!r.ok)throw new Error('http '+r.status);
     const txt=await r.text();
     let n=0,pending=null;
-    for(const line of txt.split(/\r?\n/)){
+    for(const line of txt.split(String.fromCharCode(10))){
       if(line.startsWith('#EXTINF'))pending=line;
       else if(line.trim()&&pending){
         const name=(pending.split(',').pop()||'').trim()||'未命名';
         const gt=(pending.match(/group-title="([^"]*)"/)||[])[1]||'';
         const u=line.trim();
-        if(/^https?:\/\//i.test(u)){channels.push({name,group:'TG·'+label,sub:gt,play:base+'/hls?u='+encodeURIComponent(u)});n++;}
+        if(/^https?:\/\//i.test(u)){
+          const proxied=base+'/hls?u='+encodeURIComponent(u);
+          channels.push({name,group:'TG·'+label,sub:gt,play:proxied,lines:[proxied]});n++;
+        }
         pending=null;
       }
     }
@@ -337,11 +474,9 @@ async function loadSub(key,label,btn){
   }catch(e){btn.textContent=label+' ❌点我重试';}
 }
 renderSrcs();
-
 renderAll();
+loadGateway(document.getElementById('gatewayBtn'));
 loadWorkerChannels();
-const last=parseInt(localStorage.getItem('mytv_pub_last')||'-1',10);
-if(last>=0&&channels[last])play(last);
 </script>
 </body>
 </html>
