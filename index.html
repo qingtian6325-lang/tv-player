@@ -333,16 +333,33 @@ function play(idx,lineIndex,attempt){
       };
     }
   };
-  playTimer=setTimeout(fail,15000);
+  playTimer=setTimeout(()=>{
+    if(v.readyState>=2){markOk();showTap();}
+    else fail();
+  },15000);
+  function showTap(){
+    if(token!==playToken)return;
+    show('<div>频道已载入<button id="retryBtn">▶ 点这里播放</button></div>');
+    document.getElementById('retryBtn').onclick=()=>{
+      hide();const p=v.play();if(p&&p.catch)p.catch(()=>{});
+    };
+  }
+  function tryPlay(){
+    const p=v.play();
+    if(p&&p.catch)p.catch(err=>{
+      if(err&&err.name==='NotAllowedError'&&v.readyState>=2){markOk();showTap();}
+    });
+  }
   if(v.canPlayType('application/vnd.apple.mpegurl')){
     v.src=url;
     v.onplaying=markOk;
+    v.oncanplay=()=>{if(token===playToken&&!settled){markOk();tryPlay();}};
     v.onerror=fail;
-    const p=v.play();if(p&&p.catch)p.catch(()=>{});
+    tryPlay();
   }else if(window.Hls&&Hls.isSupported()){
     hls=new Hls({maxBufferLength:30,liveSyncDurationCount:3});
     hls.loadSource(url);hls.attachMedia(v);
-    hls.on(Hls.Events.MANIFEST_PARSED,()=>{markOk();const p=v.play();if(p&&p.catch)p.catch(()=>{});});
+    hls.on(Hls.Events.MANIFEST_PARSED,()=>{markOk();tryPlay();});
     hls.on(Hls.Events.ERROR,(ev,data)=>{
       if(!data||!data.fatal)return;
       if(data.type===Hls.ErrorTypes.MEDIA_ERROR&&hls){try{hls.recoverMediaError();return;}catch(e){}}
