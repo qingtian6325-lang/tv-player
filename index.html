@@ -476,7 +476,6 @@ function play(idx,lineIndex,attempt){
     v.oncanplay=()=>{if(token===playToken&&!settled){markOk();tryPlay();}};
     v.onerror=fail;
     tryPlay();
-  }
   }else{show('❌ 当前浏览器不支持 HLS 播放');}
 }
 v.addEventListener('playing',()=>{
